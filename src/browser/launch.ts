@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { DATA_DIR } from "../shared/paths.js";
 import { CdpClient, findOrCreatePage } from "./cdp.js";
+import { stealthEnabled } from "./stealth.js";
 
 export const VIEWPORT = { width: 1280, height: 800 } as const;
 
@@ -128,6 +129,9 @@ function chromiumArgs(profileDir: string): string[] {
     "--disable-dev-shm-usage",
     "--mute-audio",
     "--password-store=basic",
+    // navigator.webdriver stays false, as in a normal Chrome (see stealth.ts).
+    ...(stealthEnabled() ? ["--disable-blink-features=AutomationControlled"] : []),
+    "--lang=en-US",
   ];
   // Chromium's sandbox refuses to run as root; elsewhere keep it on.
   if (process.getuid?.() === 0 || process.env.BROWSER_NO_SANDBOX === "1") args.push("--no-sandbox");
