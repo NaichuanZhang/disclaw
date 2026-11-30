@@ -33,6 +33,12 @@ class FakePage implements CdpPage {
       return { result: { value: JSON.stringify(["https://example.com/", "Example"]) } } as T;
     }
     if (method === "Page.captureScreenshot") return { data: Buffer.from("jpeg").toString("base64") } as T;
+    if (method === "Browser.getVersion") {
+      return {
+        product: "HeadlessChrome/147.0.7727.0",
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/147.0.0.0 Safari/537.36",
+      } as T;
+    }
     return {} as T;
   }
 
@@ -131,6 +137,22 @@ describe("BrowserSession via the registry", () => {
     expect(b.session).toBe(a.session);
     expect(getBrowserFor("chan-1")).toBe(a.session);
     expect(pages[0].count("Emulation.setDeviceMetricsOverride")).toBe(1);
+  });
+
+  it("presents as normal Chrome unless BROWSER_STEALTH=0", async () => {
+    setBrowserLauncher(fakeLauncher());
+    await openBrowser("chan-ua");
+    const ua = pages[0].calls.find((c) => c.method === "Emulation.setUserAgentOverride");
+    expect(ua?.params.userAgent).toMatch(/ Chrome\/147/);
+    expect(JSON.stringify(ua?.params)).not.toContain("Headless");
+
+    process.env.BROWSER_STEALTH = "0";
+    try {
+      await openBrowser("chan-ua-off");
+      expect(pages[1].count("Emulation.setUserAgentOverride")).toBe(0);
+    } finally {
+      delete process.env.BROWSER_STEALTH;
+    }
   });
 
   it("enforces BROWSER_MAX", async () => {
