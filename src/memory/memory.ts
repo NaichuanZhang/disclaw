@@ -32,7 +32,7 @@ export interface MemorySearchResult {
 /** mtime (ms) of each indexed file — avoids re-indexing unchanged files. */
 const mtimeCache = new Map<string, number>();
 
-let watcher: FSWatcher | null = null;
+const watchers: FSWatcher[] = [];
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 // ---------------------------------------------------------------------------
@@ -173,11 +173,14 @@ async function indexAllFiles(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function startWatcher(): void {
-  // Watch data directory recursively for .md changes
-  if (!existsSync(DATA_DIR)) return;
-
-  watcher = watch(DATA_DIR, { recursive: true }, (_event, filename) => {
-    if (!filename || !filename.endsWith(".md")) return;
+  // The indexer only reads MEMORY.md and memory/*.md, so watch exactly those
+  // two directories, non-recursively (one inotify watch each). A recursive
+  // watch of DATA_DIR costs one watch per file/dir, and session folders under
+  // data/sdk/ hold 100k+ entries (node_modules etc.), which exhausts
+  // fs.inotify.max_user_watches and used to crash the bot at boot (ENOSPC).
+  const onChange = (_event: string, filename: string | Buffer | null) => {
+    const name = filename?.toString();
+    if (!name || !name.endsWith(".md")) return;
 
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(async () => {
@@ -188,9 +191,25 @@ function startWatcher(): void {
         console.error("[memory] Re-index error:", err);
       }
     }, 1500);
-  });
+  };
 
-  console.log("[memory] Watching data/ for changes");
+  for (const dir of [DATA_DIR, MEMORY_DIR]) {
+    if (!existsSync(dir)) continue;
+    try {
+      const w = watch(dir, { recursive: false }, onChange);
+      // Async errors (e.g. ENOSPC) must never take the bot down: memory
+      // still works, it just stops hot-reloading.
+      w.on("error", (err) => {
+        console.error(`[memory] Watcher for ${relative(DATA_DIR, dir) || "data/"} failed; hot-reload disabled for it:`, err);
+        try { w.close(); } catch { /* already closed */ }
+      });
+      watchers.push(w);
+    } catch (err) {
+      console.error(`[memory] Could not watch ${dir}; hot-reload disabled for it:`, err);
+    }
+  }
+
+  console.log(`[memory] Watching MEMORY.md and memory/ for changes (${watchers.length} watcher(s))`);
 }
 
 // ---------------------------------------------------------------------------
@@ -295,9 +314,10 @@ export function stopMemoryWatcher(): void {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
-  if (watcher) {
-    watcher.close();
-    watcher = null;
+  if (watchers.length) {
+    for (const w of watchers.splice(0)) {
+      try { w.close(); } catch { /* already closed */ }
+    }
     console.log("[memory] Watcher stopped");
   }
 }
