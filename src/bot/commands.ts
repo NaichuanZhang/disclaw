@@ -24,6 +24,8 @@ import {
   stopAllSdkSessions,
 } from "../sdk/index.js";
 import { CAVEMAN_LEVELS, getCavemanLevel } from "../shared/prompt-fragments.js";
+import { DEFAULT_PROGRESS_MODE, PROGRESS_MODES, getProgressMode } from "../sdk/activity.js";
+import type { ProgressMode } from "../sdk/activity.js";
 import {
   parseQuestionCustomId,
   resolveQuestionByIndex,
@@ -180,6 +182,24 @@ export const slashCommands: ApplicationCommandData[] = [
   {
     name: "restart",
     description: "Restart the bot process",
+  },
+  {
+    name: "progress",
+    description: "How tool activity is shown in this channel: concise (default), verbose, or off",
+    options: [
+      {
+        name: "mode",
+        description: "concise = one live status line, verbose = every tool call, off = replies only",
+        type: ApplicationCommandOptionType.String,
+        required: false,
+        choices: [
+          { name: "concise", value: "concise" },
+          { name: "verbose", value: "verbose" },
+          { name: "off", value: "off" },
+          { name: "default", value: "default" },
+        ],
+      },
+    ],
   },
   {
     name: "caveman",
@@ -515,6 +535,9 @@ export async function handleInteraction(interaction: Interaction): Promise<void>
       }
       case "caveman":
         await handleCaveman(interaction);
+        break;
+      case "progress":
+        await handleProgress(interaction);
         break;
       default:
         await interaction.reply({
@@ -1007,6 +1030,7 @@ async function handleHelp(
           "`/cron run <id>` — Force-run a job now",
           "`/cron history <id>` — View run history",
           "`/cron set-model <id> <model>` — Override the model for one job",
+          "`/progress mode:<concise|verbose|off|default>` — How tool activity is shown here",
           "`/caveman` — Show caveman-speak status for this channel",
           "`/caveman level:<lite|full|ultra|off>` — Toggle terse caveman-speak mode",
           "`/restart` — Restart the bot process",
@@ -1948,6 +1972,66 @@ async function handleCaveman(
     ephemeral: true,
   });
   console.log(`[bot] Caveman mode set to "${level}" for channel ${channelId} by ${interaction.user.tag}`);
+}
+
+// ---------------------------------------------------------------------------
+// /progress
+// ---------------------------------------------------------------------------
+
+const PROGRESS_DESCRIPTIONS: Record<ProgressMode, string> = {
+  concise: "one live status line per stretch of work, collapsed into a summary",
+  verbose: "every tool call with its exact command or path",
+  off: "replies and the usage footer only",
+};
+
+async function handleProgress(
+  interaction: import("discord.js").ChatInputCommandInteraction,
+): Promise<void> {
+  const channelId = interaction.channelId;
+  const mode = interaction.options.getString("mode");
+  const existing = getChannelConfig(channelId);
+
+  if (!mode) {
+    // Same resolution as the session: this channel/thread, then its parent.
+    const own = getProgressMode(existing);
+    const parentId =
+      interaction.channel && "parentId" in interaction.channel
+        ? (interaction.channel.parentId ?? null)
+        : null;
+    const inherited = !own && parentId ? getProgressMode(getChannelConfig(parentId)) : undefined;
+    const active = own ?? inherited ?? DEFAULT_PROGRESS_MODE;
+    const source = own ? "set here" : inherited ? "inherited from the parent channel" : "default";
+    await interaction.reply({
+      content: `⚙️ Tool progress is **${active}** (${source}) — ${PROGRESS_DESCRIPTIONS[active]}.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  const settings = { ...(existing?.settings ?? {}) };
+  if (mode === "default") {
+    delete settings.toolProgress;
+  } else if ((PROGRESS_MODES as readonly string[]).includes(mode)) {
+    settings.toolProgress = mode;
+  } else {
+    await interaction.reply({
+      content: `Unknown mode \`${mode}\`. Use concise, verbose, off, or default.`,
+      ephemeral: true,
+    });
+    return;
+  }
+  setChannelConfig(channelId, { guildId: interaction.guildId ?? undefined, settings });
+
+  const applied = (mode === "default" ? DEFAULT_PROGRESS_MODE : mode) as ProgressMode;
+  await interaction.reply({
+    content:
+      (mode === "default"
+        ? `⚙️ Tool progress override cleared here — falls back to the parent channel, else **${DEFAULT_PROGRESS_MODE}**.`
+        : `⚙️ Tool progress set to **${applied}** — ${PROGRESS_DESCRIPTIONS[applied]}.`) +
+      "\n-# Applies from the next turn; no restart needed.",
+    ephemeral: true,
+  });
+  console.log(`[bot] Tool progress set to "${mode}" for channel ${channelId} by ${interaction.user.tag}`);
 }
 
 // ---------------------------------------------------------------------------

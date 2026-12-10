@@ -49,6 +49,7 @@ interface SessionInternals {
   outbound: SdkRelayQueue;
   lastUserId: string | undefined;
   currentUserId: () => string | undefined;
+  turnProgressMode: "concise" | "verbose" | "off" | null;
 }
 
 function makeSession(id: string) {
@@ -259,8 +260,9 @@ describe("session relay", () => {
     expect(sent).toEqual([]);
   });
 
-  it("surfaces a failed tool result, labelled with the tool that failed", async () => {
+  it("surfaces a failed tool result, labelled with the tool that failed (verbose)", async () => {
     const { sent, internals } = makeSession("chan-relay-4");
+    internals.turnProgressMode = "verbose";
 
     await internals.relay({
       type: "assistant",

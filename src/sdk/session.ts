@@ -49,6 +49,12 @@ import { findOrphans, linuxProcSource } from "./orphan-sweep.js";
 import { createBridgeMcpServer } from "./bridge.js";
 import { closeBrowserFor } from "../browser/manager.js";
 import { SdkRelayQueue } from "./relay-queue.js";
+import {
+  ActivityTracker,
+  DEFAULT_PROGRESS_MODE,
+  getProgressMode,
+} from "./activity.js";
+import type { ProgressMode } from "./activity.js";
 import type { EditableHandle } from "./relay-queue.js";
 import {
   applyTaskEvent,
@@ -283,6 +289,11 @@ function sendPayloadTo(target: SdkChannelTarget, payload: unknown): Promise<unkn
   return send.call(target, payload);
 }
 
+/** A status-line message: plain text, never pinging anyone. */
+function statusPayload(content: string): { content: string; allowedMentions: { parse: never[] } } {
+  return { content, allowedMentions: { parse: [] } };
+}
+
 async function editPayload(message: unknown, payload: unknown): Promise<unknown> {
   const edit = (message as { edit?: (payload: unknown) => Promise<unknown> } | null)?.edit;
   if (typeof edit !== "function") throw new Error("sent message is not editable");
@@ -339,6 +350,10 @@ export class SdkSession {
   private sawTurnOutput = false;
   /** How many times the running turn has been steered mid-flight. */
   private steerCount = 0;
+  /** `/progress` mode for the running turn; read lazily, reset in endTurn(). */
+  private turnProgressMode: ProgressMode | null = null;
+  /** Concise mode: the live status line for the current stretch of tool work. */
+  private activity: { tracker: ActivityTracker; handle: EditableHandle } | null = null;
 
   /** Live SDK query handle — needed for native interrupt(). */
   private stream: Query | null = null;
@@ -643,6 +658,8 @@ export class SdkSession {
     this.turnActive = false;
     this.sawTurnOutput = false;
     this.steerCount = 0;
+    this.closeActivity();
+    this.turnProgressMode = null;
     this.closeTurnBoard();
     this.stopTyping();
     // The debounce must never outlive the turn, or the tail of a transcript
@@ -663,6 +680,7 @@ export class SdkSession {
     this.clearTurnWatchdog();
     this.pendingModelReacts = [];
 
+    this.closeActivity();
     if (notice) this.say(notice);
 
     const wake = this.wake;
@@ -1081,6 +1099,8 @@ export class SdkSession {
           if (text) {
             this.sawTurnOutput = true;
             this.turnText.push(text);
+            // Close the status line first, so it reads as "what led up to this".
+            this.closeActivity();
             this.say(text);
           }
         } else if (b.type === "tool_use") {
@@ -1090,7 +1110,7 @@ export class SdkSession {
               ? b.name.replace(/^mcp__discordclaw__/, "")
               : "tool";
           if (typeof b.id === "string") this.rememberToolName(b.id, this.lastToolName);
-          this.sayProgress(this.formatToolUse(b));
+          this.relayToolUse(b);
         }
       }
       return;
@@ -1113,6 +1133,14 @@ export class SdkSession {
           "tool";
         const detail = summariseToolResult(b.content);
         this.sawTurnOutput = true;
+        const mode = this.progressMode();
+        if (mode === "off") continue;
+        if (mode === "concise" && this.activity) {
+          // Folded into the tally rather than a line of its own.
+          this.activity.tracker.fail();
+          this.activity.handle.update(statusPayload(this.activity.tracker.renderLive()));
+          continue;
+        }
         this.sayProgress(
           detail
             ? `-# ⚠️ **${name}** failed · ${detail}`
@@ -1348,6 +1376,51 @@ export class SdkSession {
     return preview
       ? `-# ⚙️ **${shortName}** \`${preview}\``
       : `-# ⚙️ **${shortName}**`;
+  }
+
+  /**
+   * The channel's `/progress` mode (thread first, then parent), read once per
+   * turn — unlike the prompt settings it needs no new session to apply.
+   */
+  private progressMode(): ProgressMode {
+    if (this.turnProgressMode) return this.turnProgressMode;
+    let mode: ProgressMode | undefined;
+    try {
+      mode = this.channelSettings((config) => getProgressMode(config));
+    } catch {
+      // No DB (tests) or a bad row: fall back to the default.
+    }
+    this.turnProgressMode = mode ?? DEFAULT_PROGRESS_MODE;
+    return this.turnProgressMode;
+  }
+
+  /** Relay one tool call according to the channel's progress mode. */
+  private relayToolUse(block: Record<string, unknown>): void {
+    const mode = this.progressMode();
+    if (mode === "off") return;
+    if (mode === "verbose") {
+      this.sayProgress(this.formatToolUse(block));
+      return;
+    }
+    if (!this.activity) {
+      const tracker = new ActivityTracker();
+      tracker.record(block.name, block.input);
+      this.activity = {
+        tracker,
+        handle: this.outbound.pushEditable(statusPayload(tracker.renderLive())),
+      };
+      return;
+    }
+    this.activity.tracker.record(block.name, block.input);
+    this.activity.handle.update(statusPayload(this.activity.tracker.renderLive()));
+  }
+
+  /** Collapse the live status line into its one-line summary. */
+  private closeActivity(): void {
+    const activity = this.activity;
+    if (!activity) return;
+    this.activity = null;
+    void activity.handle.finalize(statusPayload(activity.tracker.renderSummary()));
   }
 
   /** Relay a line to the channel promptly, behind the shared send queue. */
