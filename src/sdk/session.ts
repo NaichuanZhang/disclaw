@@ -79,6 +79,7 @@ import {
 import { EVOLUTION_INSTRUCTIONS } from "../evolution/instructions.js";
 import { count } from "../metrics/counters.js";
 import { P } from "../metrics/registry.js";
+import { computeTurnCost } from "./turn-cost.js";
 
 // ---------------------------------------------------------------------------
 // Paths & constants
@@ -161,9 +162,28 @@ function clearSdkSessionId(channelId: string): void {
   const config = getChannelConfig(channelId);
   const settings: Record<string, unknown> = { ...(config?.settings ?? {}) };
   delete settings.sdkSessionId;
+  // The cost baseline belongs to that session; a fresh one counts from 0.
+  delete settings.sdkCostUsd;
   // Drop the pre-rename key too, or it resurrects the dead id on the next read.
   delete settings.pilotSessionId;
   setChannelConfig(channelId, { settings });
+}
+
+/**
+ * Persist the last cumulative `total_cost_usd` so a resumed child (whose
+ * cumulative includes the resumed transcript) is diffed against it rather
+ * than against 0. See `turn-cost.ts`.
+ */
+function saveSdkCostBaseline(channelId: string, costUsd: number): void {
+  const config = getChannelConfig(channelId);
+  setChannelConfig(channelId, {
+    settings: { ...(config?.settings ?? {}), sdkCostUsd: costUsd },
+  });
+}
+
+function loadSdkCostBaseline(channelId: string): number {
+  const value = getChannelConfig(channelId)?.settings?.sdkCostUsd;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /**
@@ -854,6 +874,8 @@ export class SdkSession {
 
   private buildOptions(): Options {
     const resume = loadSdkSessionId(this.channelId);
+    // A resumed child's cumulative cost includes the transcript it resumes.
+    this.lastCostUsd = resume ? loadSdkCostBaseline(this.channelId) : 0;
     const fallbackModel = this.fallbackModelOption();
     return {
       ...(fallbackModel ? { fallbackModel } : {}),
@@ -1335,8 +1357,15 @@ export class SdkSession {
     if (inTokens + outTokens + cacheRead + cacheCreate === 0) return null;
 
     const totalCost = num(result.total_cost_usd);
-    const turnCost = Math.max(0, totalCost - this.lastCostUsd);
-    if (totalCost > 0) this.lastCostUsd = totalCost;
+    const turnCost = computeTurnCost(totalCost, this.lastCostUsd);
+    if (totalCost > 0) {
+      this.lastCostUsd = totalCost;
+      try {
+        saveSdkCostBaseline(this.channelId, totalCost);
+      } catch (err) {
+        console.warn(`[sdk] could not persist cost baseline for ${this.channelId}:`, err);
+      }
+    }
 
     const model = primaryModel(result.modelUsage) ?? "sdk";
     const durationMs = num(result.duration_ms);
