@@ -26,6 +26,11 @@
  *                         Only meaningful with a multilingual model; the
  *                         `.en` models ignore it.
  *   WHISPER_CPP_THREADS — thread count (default: 4)
+ *   WHISPER_CPP_PROMPT — initial prompt (default steers Mandarin to Simplified
+ *                         Chinese with punctuation); "" disables it.
+ *   WHISPER_CPP_ALLOWED_LANGS — with lang=auto, a detected language outside
+ *                         this list (default "zh,en"; "" = no check) triggers
+ *                         one re-run forced to the first entry.
  *   WHISPER_CPP_VAD    — "0" disables Silero VAD segmentation (default: on
  *                         whenever the VAD model file exists).
  *   WHISPER_CPP_VAD_MODEL — path to the Silero GGML VAD model (default:
@@ -46,7 +51,14 @@ import { randomBytes } from "crypto";
 import { fileURLToPath } from "url";
 import { count } from "../metrics/counters.js";
 import { P } from "../metrics/registry.js";
-import { buildWhisperArgs, collapseRepeats } from "./whisper-args.js";
+import {
+  buildWhisperArgs,
+  collapseRepeats,
+  DEFAULT_WHISPER_PROMPT,
+  fallbackLanguage,
+  parseAllowedLangs,
+  parseDetectedLanguage,
+} from "./whisper-args.js";
 
 export { buildWhisperArgs, collapseRepeats };
 
@@ -87,6 +99,17 @@ function modelPath(): string {
 
 function langCode(): string {
   return process.env.WHISPER_CPP_LANG || DEFAULT_LANG;
+}
+
+/** WHISPER_CPP_PROMPT unset → default prompt; set to "" → no prompt. */
+function promptText(): string {
+  const v = process.env.WHISPER_CPP_PROMPT;
+  return v === undefined ? DEFAULT_WHISPER_PROMPT : v;
+}
+
+function allowedLangs(): string[] {
+  const v = process.env.WHISPER_CPP_ALLOWED_LANGS;
+  return parseAllowedLangs(v === undefined ? "zh,en" : v);
 }
 
 function threadCount(): string {
@@ -216,7 +239,7 @@ export async function ensureWhisperCppReady(): Promise<boolean> {
     }
 
     console.log(
-      `[whispercpp] ready — bin=${bin} model=${model} lang=${langCode()} threads=${threadCount()} vad=${vadModelPath() ?? "off"}`,
+      `[whispercpp] ready — bin=${bin} model=${model} lang=${langCode()} threads=${threadCount()} allowed=${allowedLangs().join(",") || "any"} prompt=${promptText() ? "on" : "off"} vad=${vadModelPath() ?? "off"}`,
     );
     return finish(true, null);
   })();
@@ -296,22 +319,36 @@ async function runWhisperCli(
   console.log(`[whispercpp] Transcribing ${label} locally...`);
   const startedAt = Date.now();
 
-  const result = await runCommand(
-    binPath(),
-    buildWhisperArgs({
-      model: modelPath(),
-      wavPath,
-      lang: langCode(),
-      threads: threadCount(),
-      vadModel: vadModelPath(),
-    }),
-    { timeoutMs: 5 * 60 * 1000 },
-  );
-
-  if (result.code !== 0) {
-    throw new Error(
-      `whisper-cli failed (exit ${result.code}): ${shortDetail(result, 500)}`,
+  const run = async (lang: string) => {
+    const res = await runCommand(
+      binPath(),
+      buildWhisperArgs({
+        model: modelPath(),
+        wavPath,
+        lang,
+        threads: threadCount(),
+        vadModel: vadModelPath(),
+        prompt: promptText(),
+      }),
+      { timeoutMs: 5 * 60 * 1000 },
     );
+    if (res.code !== 0) {
+      throw new Error(
+        `whisper-cli failed (exit ${res.code}): ${shortDetail(res, 500)}`,
+      );
+    }
+    return res;
+  };
+
+  const requested = langCode();
+  let result = await run(requested);
+  const detected = parseDetectedLanguage(result.stderr);
+  const forced = fallbackLanguage(requested, detected, allowedLangs());
+  if (forced) {
+    console.log(
+      `[whispercpp] detected '${detected}' is not in the allowed languages — re-running with -l ${forced}`,
+    );
+    result = await run(forced);
   }
 
   // Collapse on raw lines first (a loop is usually one segment per line,
@@ -327,7 +364,7 @@ async function runWhisperCli(
   }
 
   console.log(
-    `[whispercpp] Transcribed in ${elapsed}s (${text.length} chars): "${text.slice(0, 100)}${text.length > 100 ? "..." : ""}"`,
+    `[whispercpp] Transcribed in ${elapsed}s [${forced ? `${detected}→${forced}` : detected ?? requested}] (${text.length} chars): "${text.slice(0, 100)}${text.length > 100 ? "..." : ""}"`,
   );
   return text;
 }
