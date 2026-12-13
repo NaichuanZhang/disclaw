@@ -26,6 +26,16 @@
  *                         Only meaningful with a multilingual model; the
  *                         `.en` models ignore it.
  *   WHISPER_CPP_THREADS — thread count (default: 4)
+ *   WHISPER_CPP_VAD    — "0" disables Silero VAD segmentation (default: on
+ *                         whenever the VAD model file exists).
+ *   WHISPER_CPP_VAD_MODEL — path to the Silero GGML VAD model (default:
+ *                         data/asr/whisper.cpp/models/ggml-silero-v6.2.0.bin).
+ *
+ * Anti-hallucination defaults: `-mc 0` (no previous-text context, so one bad
+ * window cannot seed a repetition loop through the rest of the file), `-sns`
+ * (suppress non-speech tokens), VAD segmentation capped at 28 s per segment
+ * (silence never reaches the decoder), and `collapseRepeats()` as a last-line
+ * guard that folds a sentence repeated 3+ times in a row into one.
  */
 
 import { spawn } from "child_process";
@@ -36,6 +46,9 @@ import { randomBytes } from "crypto";
 import { fileURLToPath } from "url";
 import { count } from "../metrics/counters.js";
 import { P } from "../metrics/registry.js";
+import { buildWhisperArgs, collapseRepeats } from "./whisper-args.js";
+
+export { buildWhisperArgs, collapseRepeats };
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 /** Repo root — this file lives at <root>/src/audio/. */
@@ -46,6 +59,13 @@ const DEFAULT_BIN = join(ASR_DIR, "build", "bin", "whisper-cli");
 const MULTILINGUAL_MODEL = join(ASR_DIR, "models", "ggml-small.bin");
 const ENGLISH_ONLY_MODEL = join(ASR_DIR, "models", "ggml-base.en.bin");
 const DEFAULT_LANG = "auto";
+const DEFAULT_VAD_MODEL = join(ASR_DIR, "models", "ggml-silero-v6.2.0.bin");
+
+function vadModelPath(): string | null {
+  if (process.env.WHISPER_CPP_VAD === "0") return null;
+  const p = process.env.WHISPER_CPP_VAD_MODEL || DEFAULT_VAD_MODEL;
+  return existsSync(p) ? p : null;
+}
 
 function binPath(): string {
   return process.env.WHISPER_CPP_BIN || DEFAULT_BIN;
@@ -196,7 +216,7 @@ export async function ensureWhisperCppReady(): Promise<boolean> {
     }
 
     console.log(
-      `[whispercpp] ready — bin=${bin} model=${model} lang=${langCode()} threads=${threadCount()}`,
+      `[whispercpp] ready — bin=${bin} model=${model} lang=${langCode()} threads=${threadCount()} vad=${vadModelPath() ?? "off"}`,
     );
     return finish(true, null);
   })();
@@ -278,18 +298,13 @@ async function runWhisperCli(
 
   const result = await runCommand(
     binPath(),
-    [
-      "-m",
-      modelPath(),
-      "-f",
+    buildWhisperArgs({
+      model: modelPath(),
       wavPath,
-      "-l",
-      langCode(),
-      "-t",
-      threadCount(),
-      "-nt", // no timestamps — plain text only
-      "-np", // no progress/system prints, keeps stdout clean
-    ],
+      lang: langCode(),
+      threads: threadCount(),
+      vadModel: vadModelPath(),
+    }),
     { timeoutMs: 5 * 60 * 1000 },
   );
 
@@ -299,7 +314,9 @@ async function runWhisperCli(
     );
   }
 
-  const text = cleanTranscript(result.stdout);
+  // Collapse on raw lines first (a loop is usually one segment per line,
+  // often unpunctuated in Chinese), then again on the joined sentences.
+  const text = collapseRepeats(cleanTranscript(collapseRepeats(result.stdout)));
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
 
   if (!text) {
