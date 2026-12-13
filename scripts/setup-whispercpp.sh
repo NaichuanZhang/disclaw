@@ -58,6 +58,14 @@ else
   echo "==> Model already present: $MODEL_FILE"
 fi
 
+VAD_FILE="$ASR_DIR/models/ggml-silero-v6.2.0.bin"
+if [ ! -f "$VAD_FILE" ]; then
+  echo "==> Downloading Silero VAD model (used to skip silence / prevent repetition loops)"
+  ./models/download-vad-model.sh silero-v6.2.0 || echo "WARN: VAD model download failed; transcription will run without VAD."
+else
+  echo "==> VAD model already present: $VAD_FILE"
+fi
+
 echo "==> Smoke test"
 ffmpeg -y -loglevel error -i samples/jfk.wav -ar 16000 -ac 1 -c:a pcm_s16le /tmp/whispercpp-smoke.wav
 "$BIN" -m "$MODEL_FILE" -f /tmp/whispercpp-smoke.wav -nt -np

@@ -87,7 +87,7 @@ In guild text channels, the bot always creates a new thread on the user's messag
 
 Live voice chat (the v1 voice assistant and the cycling voice coach) was removed; the last full version is the git tag `archive/voice-v1`. `src/voice/` keeps only an **unwired skeleton** for a future duplex speech-to-speech model: `types.ts` (zero-dependency `VoiceTransport` / `DuplexVoiceModel` / `DuplexEvent` interfaces, imported by nothing) and `README.md` (what v1 had, which files are worth restoring from the tag, and the wiring checklist — deps, `GuildVoiceStates` intent, `index.ts`, `/join`·`/leave`, metrics). None of it is compiled into a running path.
 
-Voice *messages* still work: `audio/transcribe.ts` transcribes audio attachments locally with `audio/whispercpp-transcribe.ts` (whisper.cpp native binary, no Python, no key; set up via `scripts/setup-whispercpp.sh`). There is no remote fallback. On failure `getLastTranscriptionFailureSummary()` returns the reason for logging.
+Voice *messages* still work: `audio/transcribe.ts` transcribes audio attachments locally with `audio/whispercpp-transcribe.ts` (whisper.cpp native binary, no Python, no key; set up via `scripts/setup-whispercpp.sh`). Decoding runs with `-mc 0` (no previous-text context) and `-sns`, plus Silero VAD segmentation (≤28 s per segment) whenever `models/ggml-silero-v6.2.0.bin` exists (`WHISPER_CPP_VAD=0` disables, `WHISPER_CPP_VAD_MODEL` overrides the path); `collapseRepeats()` folds a sentence repeated 3+ times in a row — together these stop Whisper's long-audio repetition loops. There is no remote fallback. On failure `getLastTranscriptionFailureSummary()` returns the reason for logging.
 
 ### Session Management
 
