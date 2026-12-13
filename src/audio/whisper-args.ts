@@ -13,17 +13,25 @@ export function buildWhisperArgs(opts: {
   lang: string;
   threads: string;
   vadModel: string | null;
+  /** Initial prompt; empty/undefined = none. */
+  prompt?: string;
 }): string[] {
+  const prompt = opts.prompt?.trim() || "";
   const args = [
     "-m", opts.model,
     "-f", opts.wavPath,
     "-l", opts.lang,
     "-t", opts.threads,
     "-nt", // no timestamps — plain text only
-    "-np", // no progress/system prints, keeps stdout clean
-    "-mc", "0", // no previous-text context: stops repetition loops propagating
+    // No -np: system prints go to stderr (stdout stays clean) and we need
+    // the "auto-detected language" line from it for the language fallback.
+    // Max context: 0 stops repetition loops propagating, but whisper.cpp then
+    // drops the initial prompt too — so with a prompt keep a small window
+    // (the carried prompt fills most of it) instead.
+    "-mc", prompt ? "24" : "0",
     "-sns", // suppress non-speech tokens
   ];
+  if (prompt) args.push("--prompt", prompt, "--carry-initial-prompt");
   if (opts.vadModel) {
     args.push(
       "--vad",
@@ -59,4 +67,36 @@ export function collapseRepeats(text: string, minRun = 3): string {
     i = j;
   }
   return out.join("").replace(/\s+/g, " ").trim();
+}
+
+/** Default initial prompt: steers Mandarin output to Simplified + punctuation. */
+export const DEFAULT_WHISPER_PROMPT = "以下是普通话的句子，使用简体中文。";
+
+/** Parse whisper-cli's `auto-detected language: xx (p = …)` stderr line. */
+export function parseDetectedLanguage(stderr: string): string | null {
+  const m = stderr.match(/auto-detected language:\s*([a-z]{2,3})\b/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** Parse a comma-separated language allowlist ("zh,en"); empty → []. */
+export function parseAllowedLangs(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Decide whether an auto-detected run must be redone with a forced language.
+ * Returns the language to force, or null to keep the result. Only applies when
+ * the request was `auto`, an allowlist exists, and the detected language is
+ * known and outside it.
+ */
+export function fallbackLanguage(
+  requested: string,
+  detected: string | null,
+  allowed: string[],
+): string | null {
+  if (requested !== "auto" || allowed.length === 0 || !detected) return null;
+  return allowed.includes(detected) ? null : allowed[0];
 }
