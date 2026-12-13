@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   buildWhisperArgs,
   collapseRepeats,
-} from "../../src/audio/whispercpp-transcribe.js";
+} from "../../src/audio/whisper-args.js";
 
 const base = { model: "m.bin", wavPath: "a.wav", lang: "auto", threads: "4" };
 
