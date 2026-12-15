@@ -80,6 +80,13 @@ import { EVOLUTION_INSTRUCTIONS } from "../evolution/instructions.js";
 import { count } from "../metrics/counters.js";
 import { P } from "../metrics/registry.js";
 import { computeTurnCost } from "./turn-cost.js";
+import {
+  LOCAL_BRIDGE_TOOLS,
+  LOCAL_BUILTIN_TOOLS,
+  buildLocalModelEnv,
+  getLocalModelConfig,
+  resolveLocalModelFlag,
+} from "../shared/local-model.js";
 
 // ---------------------------------------------------------------------------
 // Paths & constants
@@ -354,6 +361,8 @@ export class SdkSession {
   private wake: (() => void) | null = null;
   private closed = false;
   private started = false;
+  /** Decided once per child in buildOptions(): local-model lean mode. */
+  private local = false;
 
   private turnActive = false;
   /** Watchdog for the turn in flight — see SDK_TURN_TIMEOUT_MS. */
@@ -547,7 +556,7 @@ export class SdkSession {
       this.pendingModelReacts.push(react);
       return;
     }
-    void react(modelFamilyEmoji(this.activeModel)).catch(() => {
+    void react(this.modelEmoji()).catch(() => {
       // Reactions are cosmetic — a missing permission must not break the turn.
     });
   }
@@ -559,12 +568,16 @@ export class SdkSession {
   private reportModel(model: unknown): void {
     this.activeModel = typeof model === "string" && model ? model : null;
     const label = this.activeModel ? `\`${shortModelName(this.activeModel)}\`` : "unknown";
-    this.say(`-# ${modelFamilyEmoji(this.activeModel)} running on ${label}`);
+    this.say(
+      this.local
+        ? `-# 🏠 running locally on ${label} (${getLocalModelConfig().baseUrl}) — lean mode, no skills/evolve`
+        : `-# ${modelFamilyEmoji(this.activeModel)} running on ${label}`,
+    );
     console.log(`[sdk] ${this.channelId} running on ${this.activeModel ?? "unknown"}`);
     const parked = this.pendingModelReacts;
     this.pendingModelReacts = [];
     for (const react of parked) {
-      void react(modelFamilyEmoji(this.activeModel)).catch(() => {});
+      void react(this.modelEmoji()).catch(() => {});
     }
   }
 
@@ -754,6 +767,37 @@ export class SdkSession {
    * applies only when there is no `/model` selection and no explicit override
    * (a cron job's model), both of which outrank it.
    */
+  private modelEmoji(): string {
+    return this.local && this.activeModel ? "🏠" : modelFamilyEmoji(this.activeModel);
+  }
+
+  /** `/local` flag, thread row first, then the parent channel. Default off. */
+  private isLocalModel(): boolean {
+    return resolveLocalModelFlag(
+      getChannelConfig(this.channelId)?.settings,
+      this.parentId ? getChannelConfig(this.parentId)?.settings : undefined,
+    );
+  }
+
+  /**
+   * Short system prompt for local sessions. The claude_code preset, the skill
+   * listing, the evolution rules and the repo CLAUDE.md together exceed a 32K
+   * window, so a local child gets identity + channel prompt + the essentials.
+   */
+  private buildLocalSystemPrompt(): string {
+    return [
+      "You are DiscordClaw, a helpful assistant running on a local model and",
+      `wired to Discord channel ${this.channelId}. Your text output is relayed to the`,
+      "channel: answer conversationally and concisely, using Discord markdown.",
+      "",
+      "You have shell and file tools (Bash, Read, Write, Edit, Grep, Glob) plus",
+      "mcp__discordclaw__send_message, mcp__discordclaw__send_file and",
+      "mcp__discordclaw__memory_search. Use a tool only when it is needed.",
+      `Your working directory is ${this.sessionDir()}; write files there.`,
+      "Do not edit the bot's source code.",
+    ].join("\n") + this.buildIdentityPrompt() + this.buildChannelPrompt() + this.buildCavemanPrompt();
+  }
+
   private modelEnvOverrides(): Record<string, string> {
     if (pickSdkEnv(process.env, "ANTHROPIC_MODEL") && !this.modelOverride && !getSelectedModel()) return {};
     const model = resolveModel(this.modelOverride);
@@ -876,8 +920,11 @@ export class SdkSession {
     const resume = loadSdkSessionId(this.channelId);
     // A resumed child's cumulative cost includes the transcript it resumes.
     this.lastCostUsd = resume ? loadSdkCostBaseline(this.channelId) : 0;
-    const fallbackModel = this.fallbackModelOption();
-    return {
+    this.local = this.isLocalModel();
+    const local = this.local;
+    // No cloud fallback for a local child: its base URL is the local server.
+    const fallbackModel = local ? undefined : this.fallbackModelOption();
+    const options: Options = {
       ...(fallbackModel ? { fallbackModel } : {}),
       cwd: this.sessionDir(),
       env: buildSdkEnv({ overrides: this.modelEnvOverrides() }),
@@ -900,8 +947,9 @@ export class SdkSession {
           sessionDir: this.sessionDir(),
           openEditable: (payload) => this.outbound.pushEditable(payload),
           submitChat: (text, userId, userName) => this.submit({ text, userId, userName }),
+          ...(local ? { onlyTools: LOCAL_BRIDGE_TOOLS } : {}),
         }),
-        ...(process.env.NOTION_API_KEY
+        ...(process.env.NOTION_API_KEY && !local
           ? {
               notion: {
                 type: "stdio",
@@ -912,7 +960,7 @@ export class SdkSession {
             }
           : {}),
       },
-      systemPrompt: {
+      systemPrompt: local ? this.buildLocalSystemPrompt() : {
         type: "preset",
         preset: "claude_code",
         append: [
@@ -951,6 +999,21 @@ export class SdkSession {
         const trimmed = data.trim();
         if (trimmed) console.error(`[sdk:cli] ${trimmed.slice(0, 500)}`);
       },
+    };
+    return local ? this.applyLocalOptions(options) : options;
+  }
+
+  /**
+   * Local-model lean mode on top of the normal options: the local server's env
+   * (cloud credentials replaced), the small built-in tool set, and no project
+   * settings — the repo CLAUDE.md alone would fill a 32K window.
+   */
+  private applyLocalOptions(options: Options): Options {
+    return {
+      ...options,
+      env: buildSdkEnv({ overrides: buildLocalModelEnv() }),
+      tools: [...LOCAL_BUILTIN_TOOLS],
+      settingSources: [],
     };
   }
 
@@ -1377,8 +1440,8 @@ export class SdkSession {
         ? ` (failover from ${shortModelName(this.activeModel)})`
         : "";
     if (failedOver) console.log(`[sdk] ${this.channelId} turn ran on ${model}, started on ${this.activeModel}`);
-    const footer = `-# 📊 ${model}${failedOver} · ${fmtTokens(inTokens + cacheRead + cacheCreate)} in${cached} / ${fmtTokens(outTokens)} out · $${turnCost.toFixed(4)}${durationPart}`;
-    if (SDK_TURN_MAX_COST_USD > 0 && turnCost > SDK_TURN_MAX_COST_USD) {
+    const footer = `-# 📊 ${model}${failedOver} · ${fmtTokens(inTokens + cacheRead + cacheCreate)} in${cached} / ${fmtTokens(outTokens)} out · ${this.local ? "local, $0" : `$${turnCost.toFixed(4)}`}${durationPart}`;
+    if (!this.local && SDK_TURN_MAX_COST_USD > 0 && turnCost > SDK_TURN_MAX_COST_USD) {
       return `${footer}\n-# 💸 that turn cost $${turnCost.toFixed(4)}, over the $${SDK_TURN_MAX_COST_USD.toFixed(2)} soft cap`;
     }
     return footer;

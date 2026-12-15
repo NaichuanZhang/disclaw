@@ -42,6 +42,11 @@ export interface SdkBridgeOptions {
   openEditable?: (payload: unknown) => EditableHandle;
   /** Injects a message into this session (browser hand-back notes). */
   submitChat?: (text: string, userId: string, userName: string) => void;
+  /**
+   * When set, only these bridged tools are exposed (local-model lean mode —
+   * a small context window cannot hold every schema).
+   */
+  onlyTools?: readonly string[];
 }
 
 /** MCP server name; tools appear to the model as `mcp__discordclaw__<name>`. */
@@ -275,7 +280,7 @@ export function createBridgeMcpServer(options: SdkBridgeOptions) {
       "is the main observation, and browser_request_human hands control to the user " +
       "for logins, CAPTCHAs or anything you must not do yourself.",
     alwaysLoad: true,
-    tools: [
+    tools: filterBridgeTools([
       tool(
         "send_message",
         "Send a message to a Discord channel. Defaults to the current channel.",
@@ -768,6 +773,12 @@ export function createBridgeMcpServer(options: SdkBridgeOptions) {
       ),
 
       ...browserBridgeTools(options),
-    ],
+    ], options.onlyTools),
   });
+}
+
+function filterBridgeTools<T extends { name: string }>(tools: T[], only: readonly string[] | undefined): T[] {
+  if (!only) return tools;
+  const keep = new Set(only);
+  return tools.filter((t) => keep.has(t.name));
 }

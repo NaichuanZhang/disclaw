@@ -472,12 +472,14 @@ export async function routeModel(text: string, opts: RouteOptions = {}): Promise
 export type SessionModelPlan =
   | { action: "route"; decision: RouteDecision }
   | { action: "escalate_restart"; decision: RouteDecision }
-  | { action: "skip"; reason: "sdk_env_pin" | "model_pin" | "disabled" | "live_session" | "empty" };
+  | { action: "skip"; reason: "sdk_env_pin" | "model_pin" | "disabled" | "live_session" | "empty" | "local" };
 
 export interface SessionModelInput {
   text: string;
   channelId: string;
   hasLiveSession: boolean;
+  /** Thread/channel is on `/local`: the router never picks a cloud model for it. */
+  local?: boolean;
   attachmentNames?: readonly string[];
   judge?: JudgeFn;
 }
@@ -500,6 +502,8 @@ export async function planSessionModel(input: SessionModelInput): Promise<Sessio
   };
 
   if (!input.text?.trim()) return skip("empty");
+
+  if (input.local) return skip("local");
 
   const pinned = getSelectedModel();
   if (pinned) return skip("model_pin", { model: pinned });

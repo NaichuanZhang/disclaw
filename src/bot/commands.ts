@@ -8,6 +8,7 @@ import {
   EmbedBuilder,
   ChannelType,
 } from "discord.js";
+import { LOCAL_MODEL_SETTING, getLocalModelConfig, resolveLocalModelFlag } from "../shared/local-model.js";
 import { clearSession, resolveSession } from "../agent/sessions.js";
 import { clearThreadHistoryCache } from "./thread-history.js";
 import { buildSkillListEmbedDescriptions } from "./skills-list.js";
@@ -197,6 +198,23 @@ export const slashCommands: ApplicationCommandData[] = [
           { name: "verbose", value: "verbose" },
           { name: "off", value: "off" },
           { name: "default", value: "default" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "local",
+    description: "Run this thread/channel on the local model (Qwen on checkm8) instead of the cloud",
+    options: [
+      {
+        name: "mode",
+        description: "on, off, or status (default)",
+        type: ApplicationCommandOptionType.String,
+        required: false,
+        choices: [
+          { name: "on", value: "on" },
+          { name: "off", value: "off" },
+          { name: "status", value: "status" },
         ],
       },
     ],
@@ -535,6 +553,9 @@ export async function handleInteraction(interaction: Interaction): Promise<void>
       }
       case "caveman":
         await handleCaveman(interaction);
+        break;
+      case "local":
+        await handleLocal(interaction);
         break;
       case "progress":
         await handleProgress(interaction);
@@ -1031,6 +1052,7 @@ async function handleHelp(
           "`/cron history <id>` — View run history",
           "`/cron set-model <id> <model>` — Override the model for one job",
           "`/progress mode:<concise|verbose|off|default>` — How tool activity is shown here",
+          "`/local mode:<on|off|status>` — Run this thread/channel on the local Qwen model (default off)",
           "`/caveman` — Show caveman-speak status for this channel",
           "`/caveman level:<lite|full|ultra|off>` — Toggle terse caveman-speak mode",
           "`/restart` — Restart the bot process",
@@ -1909,6 +1931,59 @@ function buildJobDetailEmbed(job: CronJob): EmbedBuilder {
     .addFields(fields)
     .setColor(job.enabled ? 0x57f287 : 0xed4245)
     .setFooter({ text: `Created ${new Date(job.createdAt).toISOString()}` });
+}
+
+// ---------------------------------------------------------------------------
+// /local
+// ---------------------------------------------------------------------------
+
+async function handleLocal(
+  interaction: import("discord.js").ChatInputCommandInteraction,
+): Promise<void> {
+  const channelId = interaction.channelId;
+  const mode = interaction.options.getString("mode") ?? "status";
+  const channel = interaction.channel;
+  const parentId = channel && "isThread" in channel && channel.isThread() ? channel.parentId : null;
+  const own = getChannelConfig(channelId);
+  const cfg = getLocalModelConfig();
+  const where = `\`${cfg.model}\` at ${cfg.baseUrl}`;
+
+  if (mode === "status") {
+    const on = resolveLocalModelFlag(own?.settings, parentId ? getChannelConfig(parentId)?.settings : undefined);
+    const inherited = on && typeof own?.settings?.[LOCAL_MODEL_SETTING] !== "boolean";
+    await interaction.reply({
+      content: on
+        ? `🏠 Local model **on** here${inherited ? " (inherited from the parent channel)" : ""} — ${where}. \`/local mode:off\` to go back to the cloud.`
+        : `☁️ Local model **off** here (cloud models). \`/local mode:on\` to run on ${where}.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  if (mode !== "on" && mode !== "off") {
+    await interaction.reply({ content: `Unknown mode \`${mode}\`. Use on, off or status.`, ephemeral: true });
+    return;
+  }
+
+  const settings = { ...(own?.settings ?? {}) };
+  // An explicit false on a thread opts it out under a local channel; on a
+  // top-level channel "off" just clears the key (the default is off).
+  if (mode === "on") settings[LOCAL_MODEL_SETTING] = true;
+  else if (parentId) settings[LOCAL_MODEL_SETTING] = false;
+  else delete settings[LOCAL_MODEL_SETTING];
+  setChannelConfig(channelId, { guildId: interaction.guildId ?? undefined, settings });
+
+  // A transcript cannot safely move between providers, so start fresh.
+  const { stopped } = await resetSdkSessionScope(channelId);
+  await interaction.reply({
+    content:
+      (mode === "on"
+        ? `🏠 Local model **on** for this ${parentId ? "thread" : "channel and its threads"} — ${where}. Lean mode: shell/file tools + send_message/send_file/memory_search, no skills or evolve. First reply after a cold load can take a few minutes.`
+        : `☁️ Local model **off** for this ${parentId ? "thread" : "channel"} — back to cloud models.`) +
+      (stopped > 0 ? `\n-# Session reset (${stopped} stopped) — context starts fresh.` : ""),
+    ephemeral: false,
+  });
+  console.log(`[bot] Local model ${mode} for channel ${channelId} by ${interaction.user.tag}`);
 }
 
 // ---------------------------------------------------------------------------
