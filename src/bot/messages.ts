@@ -29,6 +29,7 @@ import {
   type SdkChannelTarget,
 } from "../sdk/index.js";
 import { describeDecision, planSessionModel } from "../shared/model-router.js";
+import { resolveLocalModelFlag } from "../shared/local-model.js";
 import type Anthropic from "@anthropic-ai/sdk";
 
 // ---------------------------------------------------------------------------
@@ -677,6 +678,10 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
       text,
       channelId: target.id,
       hasLiveSession: hasLiveSdkSession(target.id),
+      local: resolveLocalModelFlag(
+        getChannelConfig(target.id)?.settings,
+        target.parentId ? getChannelConfig(target.parentId)?.settings : undefined,
+      ),
       attachmentNames: [...message.attachments.values()].map((a) => a.name),
     });
     if (plan.action === "route") {
