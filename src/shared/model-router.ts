@@ -472,7 +472,7 @@ export async function routeModel(text: string, opts: RouteOptions = {}): Promise
 export type SessionModelPlan =
   | { action: "route"; decision: RouteDecision }
   | { action: "escalate_restart"; decision: RouteDecision }
-  | { action: "skip"; reason: "sdk_env_pin" | "model_pin" | "disabled" | "live_session" | "empty" | "local" };
+  | { action: "skip"; reason: "sdk_env_pin" | "model_pin" | "disabled" | "live_session" | "empty" | "local" | "thread_model" };
 
 export interface SessionModelInput {
   text: string;
@@ -480,6 +480,8 @@ export interface SessionModelInput {
   hasLiveSession: boolean;
   /** Thread/channel is on `/local`: the router never picks a cloud model for it. */
   local?: boolean;
+  /** Thread pinned to a model with /thread or a [model] prefix. */
+  threadModel?: string;
   attachmentNames?: readonly string[];
   judge?: JudgeFn;
 }
@@ -504,6 +506,7 @@ export async function planSessionModel(input: SessionModelInput): Promise<Sessio
   if (!input.text?.trim()) return skip("empty");
 
   if (input.local) return skip("local");
+  if (input.threadModel) return skip("thread_model", { model: input.threadModel });
 
   const pinned = getSelectedModel();
   if (pinned) return skip("model_pin", { model: pinned });

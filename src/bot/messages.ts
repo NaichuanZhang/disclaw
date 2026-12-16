@@ -8,7 +8,7 @@ import {
 } from "discord.js";
 import { basename, extname } from "path";
 import { resolveSession } from "../agent/sessions.js";
-import { getChannelConfig, addMessage } from "../db/index.js";
+import { getChannelConfig, setChannelConfig, addMessage } from "../db/index.js";
 import {
   findLiveQuestionForMessage,
   resolveQuestion,
@@ -28,8 +28,16 @@ import {
   submitToSdkSession,
   type SdkChannelTarget,
 } from "../sdk/index.js";
-import { describeDecision, planSessionModel } from "../shared/model-router.js";
+import { describeDecision, planSessionModel, shortModelName } from "../shared/model-router.js";
 import { resolveLocalModelFlag } from "../shared/local-model.js";
+import {
+  type ThreadModelChoice,
+  applyThreadModelChoice,
+  parseModelPrefix,
+  resolveThreadModel,
+  resolveThreadModelChoice,
+} from "../shared/thread-model.js";
+import { FALLBACK_MODEL_IDS, getCachedSelectableModelIds } from "../shared/models.js";
 import type Anthropic from "@anthropic-ai/sdk";
 
 // ---------------------------------------------------------------------------
@@ -288,7 +296,7 @@ const MAX_THREAD_NAME_LENGTH = 100;
  * Generate a short thread name from the user's message.
  * Uses the first line/sentence, truncated to Discord's limit.
  */
-function generateThreadName(userMessage: string, userName: string): string {
+export function generateThreadName(userMessage: string, userName: string): string {
   // Take first line or first 80 chars
   let name = userMessage.split("\n")[0].trim();
 
@@ -576,11 +584,37 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
   // 7. Create thread if needed (before resolving session so session uses thread ID)
   let replyTarget: DiscordMessage["channel"] | ThreadChannel = message.channel;
 
+  // 6c. `[local] …` / `[opus] …` / `[<model>] …` on a message that opens a
+  // thread: start that thread on the chosen model. Unknown tokens stay as text.
+  let threadChoice: ThreadModelChoice | undefined;
+  if (shouldCreateThread) {
+    const prefix = parseModelPrefix(cleanContent);
+    if (prefix) {
+      const ids = getCachedSelectableModelIds() ?? [...FALLBACK_MODEL_IDS];
+      // A bare "[local]" with nothing after it has nothing to send — leave it.
+      if (prefix.rest.trim() || message.attachments.size > 0) {
+        threadChoice = resolveThreadModelChoice(prefix.token, ids);
+        if (threadChoice) cleanContent = prefix.rest.trim();
+      }
+    }
+  }
+
   if (shouldCreateThread) {
     const thread = await createThreadForReply(message, cleanContent || "[Attachment]");
     if (thread) {
       replyTarget = thread;
       sessionThreadId = thread.id;
+      if (threadChoice) {
+        try {
+          setChannelConfig(thread.id, {
+            guildId: message.guildId ?? undefined,
+            settings: applyThreadModelChoice(getChannelConfig(thread.id)?.settings, threadChoice),
+          });
+          console.log(`[bot] Thread ${thread.id} started with model choice ${JSON.stringify(threadChoice)}`);
+        } catch (err) {
+          console.error("[bot] Failed to save thread model choice:", err);
+        }
+      }
     }
     // If thread creation fails, fall back to replying in channel directly
   }
@@ -624,34 +658,80 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
     );
   }
 
+  const channelName =
+    "name" in message.channel && message.channel.name ? message.channel.name : "DM";
+  await dispatchToSdkSession({
+    target,
+    replyTarget,
+    text,
+    userId: message.author.id,
+    userName: message.author.displayName ?? message.author.username,
+    userTag: message.author.username,
+    sessionThreadId,
+    channelId: message.channelId,
+    guildId: message.guildId || undefined,
+    isDM,
+    channelName,
+    discordMessageId: message.id,
+    attachmentNames: [...message.attachments.values()].map((a) => a.name),
+    react: (emoji) => message.react(emoji),
+  });
+
+}
+
+
+// ---------------------------------------------------------------------------
+// Dispatch — log the user turn, pick the model, submit to the session.
+// Shared by normal messages and `/thread`.
+// ---------------------------------------------------------------------------
+
+export interface DispatchInput {
+  target: SdkChannelTarget;
+  /** Where routing notes (-# 🧭 / 📌) are posted. */
+  replyTarget: unknown;
+  text: string;
+  userId: string;
+  userName: string;
+  /** Username for the log viewer. */
+  userTag: string;
+  sessionThreadId?: string;
+  channelId: string;
+  guildId?: string;
+  isDM: boolean;
+  channelName: string;
+  discordMessageId?: string;
+  attachmentNames: readonly string[];
+  react?: (emoji: string) => Promise<unknown>;
+}
+
+export async function dispatchToSdkSession(input: DispatchInput): Promise<void> {
+  const { target, replyTarget, text } = input;
   // Log the human side into the normal conversation tables so the thread is
   // visible to /history, the archive and get_conversation_history. The assistant
   // side is written by the session itself, once per turn.
-  const channelName =
-    "name" in message.channel && message.channel.name ? message.channel.name : "DM";
   let logSessionId: string | undefined;
   try {
     const sessionRow = resolveSession({
-      threadId: sessionThreadId,
-      channelId: message.channelId,
-      userId: message.author.id,
-      guildId: message.guildId || undefined,
-      isDM,
+      threadId: input.sessionThreadId,
+      channelId: input.channelId,
+      userId: input.userId,
+      guildId: input.guildId,
+      isDM: input.isDM,
     });
     logSessionId = sessionRow.id;
     addMessage({
       sessionId: sessionRow.id,
       role: "user",
       content: text,
-      discordMessageId: message.id,
+      ...(input.discordMessageId ? { discordMessageId: input.discordMessageId } : {}),
     });
     broadcastLog({
       type: "message",
       sessionId: sessionRow.id,
       role: "user",
       content: text,
-      channel: channelName,
-      user: message.author.username,
+      channel: input.channelName,
+      user: input.userTag,
       timestamp: Date.now(),
     });
   } catch (err) {
@@ -668,8 +748,13 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
   // pin, router toggle) is applied inside planSessionModel, and every branch
   // is logged there. Never lets a routing failure block the message.
   let modelOverride: string | undefined;
+  const ownSettings = getChannelConfig(target.id)?.settings;
+  const parentSettings = target.parentId ? getChannelConfig(target.parentId)?.settings : undefined;
+  const local = resolveLocalModelFlag(ownSettings, parentSettings);
+  const pinned = local ? undefined : resolveThreadModel(ownSettings, parentSettings);
+  const live = hasLiveSdkSession(target.id);
   const note = (line: string) => {
-    if ("send" in replyTarget) {
+    if (replyTarget && typeof replyTarget === "object" && "send" in replyTarget) {
       (replyTarget as TextChannel | ThreadChannel).send(line).catch(() => {});
     }
   };
@@ -677,14 +762,17 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
     const plan = await planSessionModel({
       text,
       channelId: target.id,
-      hasLiveSession: hasLiveSdkSession(target.id),
-      local: resolveLocalModelFlag(
-        getChannelConfig(target.id)?.settings,
-        target.parentId ? getChannelConfig(target.parentId)?.settings : undefined,
-      ),
-      attachmentNames: [...message.attachments.values()].map((a) => a.name),
+      hasLiveSession: live,
+      local,
+      threadModel: pinned,
+      attachmentNames: input.attachmentNames,
     });
-    if (plan.action === "route") {
+    if (pinned) {
+      // Pinned with /thread or a [model] prefix: every new child of this
+      // thread starts on it, so an idle reap or restart keeps the choice.
+      modelOverride = pinned;
+      if (!live) note(`-# 📌 pinned to \`${shortModelName(pinned)}\` for this thread`);
+    } else if (plan.action === "route") {
       modelOverride = plan.decision.model;
       note(`-# 🧭 ${describeDecision(plan.decision)}`);
     } else if (plan.action === "escalate_restart") {
@@ -701,15 +789,14 @@ export async function handleMessage(message: DiscordMessage): Promise<void> {
 
   submitToSdkSession(target, {
     text,
-    userId: message.author.id,
-    userName: message.author.displayName ?? message.author.username,
+    userId: input.userId,
+    userName: input.userName,
     logSessionId,
-    channelName,
-    react: (emoji) => message.react(emoji),
+    channelName: input.channelName,
+    ...(input.react ? { react: input.react } : {}),
     ...(modelOverride ? { modelOverride } : {}),
   });
   console.log(
-    `[bot] Routed message to SDK session ${target.id} (channel ${message.channelId})`,
+    `[bot] Routed message to SDK session ${target.id} (channel ${input.channelId})`,
   );
-
 }

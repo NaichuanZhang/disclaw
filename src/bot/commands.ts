@@ -8,6 +8,15 @@ import {
   EmbedBuilder,
   ChannelType,
 } from "discord.js";
+import {
+  applyThreadModelChoice,
+  describeThreadModelChoice,
+  resolveThreadModelChoice,
+} from "../shared/thread-model.js";
+import { dispatchToSdkSession, generateThreadName, registerBotThread } from "./messages.js";
+import { formatAttachmentBlock, saveSdkAttachments } from "../sdk/attachments.js";
+import { sdkSessionInboxDir } from "../sdk/session-dirs.js";
+import type { SdkChannelTarget } from "../sdk/session.js";
 import { LOCAL_MODEL_SETTING, getLocalModelConfig, resolveLocalModelFlag } from "../shared/local-model.js";
 import { clearSession, resolveSession } from "../agent/sessions.js";
 import { clearThreadHistoryCache } from "./thread-history.js";
@@ -199,6 +208,32 @@ export const slashCommands: ApplicationCommandData[] = [
           { name: "off", value: "off" },
           { name: "default", value: "default" },
         ],
+      },
+    ],
+  },
+  {
+    name: "thread",
+    description: "Start a new thread on a chosen model (local Qwen, auto, or a specific model)",
+    options: [
+      {
+        name: "prompt",
+        description: "Your first message",
+        type: ApplicationCommandOptionType.String,
+        required: true,
+        max_length: 4000,
+      },
+      {
+        name: "model",
+        description: "local, auto, or a model (opus, sonnet, an exact id…)",
+        type: ApplicationCommandOptionType.String,
+        required: false,
+        autocomplete: true,
+      },
+      {
+        name: "file",
+        description: "Optional attachment for the first message",
+        type: ApplicationCommandOptionType.Attachment,
+        required: false,
       },
     ],
   },
@@ -557,6 +592,9 @@ export async function handleInteraction(interaction: Interaction): Promise<void>
       case "local":
         await handleLocal(interaction);
         break;
+      case "thread":
+        await handleThread(interaction);
+        break;
       case "progress":
         await handleProgress(interaction);
         break;
@@ -592,6 +630,11 @@ async function handleAutocomplete(interaction: AutocompleteInteraction): Promise
       (interaction.commandName === "model" && focused.name === "name") ||
       (interaction.commandName === "cron" && focused.name === "model");
 
+    if (interaction.commandName === "thread" && focused.name === "model") {
+      await respondWithThreadModelChoices(interaction, focused.value);
+      return;
+    }
+
     if (wantsModel) {
       // `auto` means "the router decides", which only /model has — a cron job
       // with no model inherits the chain, it is never routed.
@@ -608,6 +651,29 @@ async function handleAutocomplete(interaction: AutocompleteInteraction): Promise
       await interaction.respond([]).catch(() => {});
     }
   }
+}
+
+/** `/thread model:` — local and auto first, then the cached catalog. */
+async function respondWithThreadModelChoices(
+  interaction: AutocompleteInteraction,
+  query: string,
+): Promise<void> {
+  const cached = getCachedSelectableModelIds();
+  if (!cached) warmModelCache();
+  const q = query.trim().toLowerCase();
+  const choices: { name: string; value: string }[] = [];
+  const local = getLocalModelConfig();
+  if (!q || "local".includes(q) || "qwen".includes(q)) {
+    choices.push({ name: `local — ${local.model} on your own hardware (private, free)`, value: "local" });
+  }
+  if (!q || "auto".includes(q)) {
+    choices.push({ name: "auto — router picks per thread (default)", value: "auto" });
+  }
+  for (const id of rankModelIds(cached ?? FALLBACK_MODEL_IDS, query)) {
+    if (choices.length >= AUTOCOMPLETE_LIMIT) break;
+    choices.push({ name: id, value: id });
+  }
+  await interaction.respond(choices);
 }
 
 /**
@@ -1052,6 +1118,7 @@ async function handleHelp(
           "`/cron history <id>` — View run history",
           "`/cron set-model <id> <model>` — Override the model for one job",
           "`/progress mode:<concise|verbose|off|default>` — How tool activity is shown here",
+          "`/thread prompt:<text> model:<local|auto|model>` — Start a thread on a chosen model (or prefix a message with `[local]`, `[opus]`…)",
           "`/local mode:<on|off|status>` — Run this thread/channel on the local Qwen model (default off)",
           "`/caveman` — Show caveman-speak status for this channel",
           "`/caveman level:<lite|full|ultra|off>` — Toggle terse caveman-speak mode",
@@ -1931,6 +1998,95 @@ function buildJobDetailEmbed(job: CronJob): EmbedBuilder {
     .addFields(fields)
     .setColor(job.enabled ? 0x57f287 : 0xed4245)
     .setFooter({ text: `Created ${new Date(job.createdAt).toISOString()}` });
+}
+
+// ---------------------------------------------------------------------------
+// /thread
+// ---------------------------------------------------------------------------
+
+async function handleThread(
+  interaction: import("discord.js").ChatInputCommandInteraction,
+): Promise<void> {
+  const prompt = interaction.options.getString("prompt", true).trim();
+  const modelToken = interaction.options.getString("model")?.trim() || "auto";
+  const file = interaction.options.getAttachment("file");
+  const channel = interaction.channel;
+
+  if (!interaction.inGuild() || !channel || channel.isThread() || channel.type !== ChannelType.GuildText) {
+    await interaction.reply({ content: "Use `/thread` in a server text channel (not inside a thread or DM).", ephemeral: true });
+    return;
+  }
+
+  const ids = getCachedSelectableModelIds() ?? [...FALLBACK_MODEL_IDS];
+  if (!getCachedSelectableModelIds()) warmModelCache();
+  const choice = resolveThreadModelChoice(modelToken, ids);
+  if (!choice) {
+    await interaction.reply({
+      content: `Unknown model \`${modelToken}\`. Try \`local\`, \`auto\`, a family (\`opus\`, \`sonnet\`) or pick from the list.`,
+      ephemeral: true,
+    });
+    return;
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+  const user = interaction.user;
+  const displayName = interaction.member && "displayName" in interaction.member
+    ? (interaction.member.displayName as string)
+    : user.displayName ?? user.username;
+
+  try {
+    // Slash commands carry no message to thread on, so the opener is posted
+    // by the bot, attributed to the user. Mentions are inert.
+    const shown = prompt.length > 1800 ? `${prompt.slice(0, 1800)}…` : prompt;
+    const starter = await channel.send({
+      content: `**${displayName}** (${describeThreadModelChoice(choice)}): ${shown}`,
+      allowedMentions: { parse: [] },
+    });
+    const thread = await starter.startThread({
+      name: generateThreadName(prompt, displayName),
+      autoArchiveDuration: 1440,
+    });
+    registerBotThread(thread.id);
+    setChannelConfig(thread.id, {
+      guildId: interaction.guildId ?? undefined,
+      settings: applyThreadModelChoice(getChannelConfig(thread.id)?.settings, choice),
+    });
+
+    let text = prompt;
+    if (file) {
+      const result = await saveSdkAttachments(
+        starter.id,
+        [{ name: file.name, url: file.url, size: file.size, contentType: file.contentType }],
+        { inboxDir: sdkSessionInboxDir(thread.id, channel.id) },
+      );
+      const block = formatAttachmentBlock(result);
+      if (block) text = `${text}\n${block}`;
+    }
+
+    await dispatchToSdkSession({
+      target: thread as unknown as SdkChannelTarget,
+      replyTarget: thread,
+      text,
+      userId: user.id,
+      userName: displayName,
+      userTag: user.username,
+      sessionThreadId: thread.id,
+      channelId: channel.id,
+      guildId: interaction.guildId ?? undefined,
+      isDM: false,
+      channelName: channel.name,
+      discordMessageId: starter.id,
+      attachmentNames: file ? [file.name] : [],
+    });
+
+    await interaction.editReply(`Started <#${thread.id}> on ${describeThreadModelChoice(choice)}.`);
+    console.log(`[bot] /thread ${thread.id} by ${user.tag} with ${JSON.stringify(choice)}`);
+  } catch (err) {
+    console.error("[bot] /thread failed:", err);
+    await interaction
+      .editReply(`Couldn't start the thread: ${err instanceof Error ? err.message : String(err)}`)
+      .catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
