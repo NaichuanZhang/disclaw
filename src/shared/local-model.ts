@@ -98,3 +98,47 @@ export function buildLocalModelEnv(cfg: LocalModelConfig = getLocalModelConfig()
     API_TIMEOUT_MS: "600000",
   };
 }
+
+/**
+ * Bridged tools a local child never gets, lean or full: a local model is for
+ * simple-to-medium work and must not be able to modify the bot.
+ */
+export const LOCAL_DENIED_BRIDGE_TOOLS: readonly string[] = [
+  "evolve_start",
+  "evolve_read",
+  "evolve_write",
+  "evolve_bash",
+  "evolve_propose",
+  "evolve_suggest",
+  "evolve_cancel",
+  "evolve_review",
+  "evolve_merge",
+];
+
+/** Below this window the full claude_code preset + tool schemas do not fit. */
+export const LEAN_CONTEXT_THRESHOLD = 65536;
+
+/**
+ * Lean (short prompt, 6 built-ins + 3 bridged tools) or full (normal preset,
+ * skills, project CLAUDE.md, every bridged tool except evolve_*).
+ * `LOCAL_LLM_LEAN=on|off|auto` (default auto: lean below 64K context).
+ */
+export function isLeanLocal(source: NodeJS.ProcessEnv = process.env): boolean {
+  const mode = (source.LOCAL_LLM_LEAN ?? "auto").trim().toLowerCase();
+  if (["on", "1", "true", "yes"].includes(mode)) return true;
+  if (["off", "0", "false", "no"].includes(mode)) return false;
+  return getLocalModelConfig(source).contextTokens < LEAN_CONTEXT_THRESHOLD;
+}
+
+/** Replaces the evolution rules in a full local session's prompt. */
+export const LOCAL_NO_EVOLVE_NOTE = [
+  "",
+  "",
+  "## Local model limits",
+  "",
+  "You are running on a local model for simple-to-medium tasks. You cannot",
+  "modify the bot's own source code (there are no evolve_* tools here) and must",
+  "not edit `src/`, TypeScript files, `start.sh` or `migrations/` with any tool.",
+  "If the user asks for a change to the bot itself, or for work that needs",
+  "stronger reasoning, tell them to start a cloud thread for it.",
+].join("\n");
