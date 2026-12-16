@@ -83,6 +83,9 @@ import { computeTurnCost } from "./turn-cost.js";
 import {
   LOCAL_BRIDGE_TOOLS,
   LOCAL_BUILTIN_TOOLS,
+  LOCAL_DENIED_BRIDGE_TOOLS,
+  LOCAL_NO_EVOLVE_NOTE,
+  isLeanLocal,
   buildLocalModelEnv,
   getLocalModelConfig,
   resolveLocalModelFlag,
@@ -363,6 +366,8 @@ export class SdkSession {
   private started = false;
   /** Decided once per child in buildOptions(): local-model lean mode. */
   private local = false;
+  /** Local and lean (short prompt, minimal tools) — below 64K context by default. */
+  private lean = false;
 
   private turnActive = false;
   /** Watchdog for the turn in flight — see SDK_TURN_TIMEOUT_MS. */
@@ -570,7 +575,7 @@ export class SdkSession {
     const label = this.activeModel ? `\`${shortModelName(this.activeModel)}\`` : "unknown";
     this.say(
       this.local
-        ? `-# 🏠 running locally on ${label} (${getLocalModelConfig().baseUrl}) — lean mode, no skills/evolve`
+        ? `-# 🏠 running locally on ${label} (${getLocalModelConfig().baseUrl}) — ${this.lean ? "lean mode, no skills/evolve" : "full tools, no evolve"}`
         : `-# ${modelFamilyEmoji(this.activeModel)} running on ${label}`,
     );
     console.log(`[sdk] ${this.channelId} running on ${this.activeModel ?? "unknown"}`);
@@ -922,6 +927,8 @@ export class SdkSession {
     this.lastCostUsd = resume ? loadSdkCostBaseline(this.channelId) : 0;
     this.local = this.isLocalModel();
     const local = this.local;
+    this.lean = local && isLeanLocal();
+    const lean = this.lean;
     // No cloud fallback for a local child: its base URL is the local server.
     const fallbackModel = local ? undefined : this.fallbackModelOption();
     const options: Options = {
@@ -947,9 +954,10 @@ export class SdkSession {
           sessionDir: this.sessionDir(),
           openEditable: (payload) => this.outbound.pushEditable(payload),
           submitChat: (text, userId, userName) => this.submit({ text, userId, userName }),
-          ...(local ? { onlyTools: LOCAL_BRIDGE_TOOLS } : {}),
+          ...(lean ? { onlyTools: LOCAL_BRIDGE_TOOLS } : {}),
+          ...(local ? { exceptTools: LOCAL_DENIED_BRIDGE_TOOLS } : {}),
         }),
-        ...(process.env.NOTION_API_KEY && !local
+        ...(process.env.NOTION_API_KEY && !lean
           ? {
               notion: {
                 type: "stdio",
@@ -960,7 +968,7 @@ export class SdkSession {
             }
           : {}),
       },
-      systemPrompt: local ? this.buildLocalSystemPrompt() : {
+      systemPrompt: lean ? this.buildLocalSystemPrompt() : {
         type: "preset",
         preset: "claude_code",
         append: [
@@ -991,7 +999,7 @@ export class SdkSession {
           this.buildIdentityPrompt() +
           this.buildChannelPrompt() +
           this.buildSkillsPrompt() +
-          this.buildEvolutionPrompt() +
+          (local ? LOCAL_NO_EVOLVE_NOTE : this.buildEvolutionPrompt()) +
           this.buildCavemanPrompt(),
       },
       ...(resume ? { resume } : {}),
@@ -1012,8 +1020,9 @@ export class SdkSession {
     return {
       ...options,
       env: buildSdkEnv({ overrides: buildLocalModelEnv() }),
-      tools: [...LOCAL_BUILTIN_TOOLS],
-      settingSources: [],
+      // Full mode (enough context) keeps the normal tools and project
+      // settings; evolve_* is already withheld from the bridge either way.
+      ...(this.lean ? { tools: [...LOCAL_BUILTIN_TOOLS], settingSources: [] } : {}),
     };
   }
 

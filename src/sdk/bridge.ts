@@ -47,6 +47,8 @@ export interface SdkBridgeOptions {
    * a small context window cannot hold every schema).
    */
   onlyTools?: readonly string[];
+  /** Bridged tools to withhold (local sessions never get evolve_*). */
+  exceptTools?: readonly string[];
 }
 
 /** MCP server name; tools appear to the model as `mcp__discordclaw__<name>`. */
@@ -773,12 +775,16 @@ export function createBridgeMcpServer(options: SdkBridgeOptions) {
       ),
 
       ...browserBridgeTools(options),
-    ], options.onlyTools),
+    ], options.onlyTools, options.exceptTools),
   });
 }
 
-function filterBridgeTools<T extends { name: string }>(tools: T[], only: readonly string[] | undefined): T[] {
-  if (!only) return tools;
-  const keep = new Set(only);
-  return tools.filter((t) => keep.has(t.name));
+function filterBridgeTools<T extends { name: string }>(
+  tools: T[],
+  only: readonly string[] | undefined,
+  except?: readonly string[],
+): T[] {
+  const keep = only ? new Set(only) : undefined;
+  const drop = new Set(except ?? []);
+  return tools.filter((t) => (!keep || keep.has(t.name)) && !drop.has(t.name));
 }
