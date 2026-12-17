@@ -96,6 +96,11 @@ export function buildLocalModelEnv(cfg: LocalModelConfig = getLocalModelConfig()
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cfg.maxOutputTokens),
     // A cold llama-swap load takes minutes before the first byte.
     API_TIMEOUT_MS: "600000",
+    // Tool search answers ToolSearch with Anthropic-only `tool_reference`
+    // content blocks; llama.cpp's Jinja chat templates raise on them (API 500)
+    // and the block stays in the transcript, so every resume fails again.
+    // Load every tool up front instead.
+    ENABLE_TOOL_SEARCH: "false",
   };
 }
 
