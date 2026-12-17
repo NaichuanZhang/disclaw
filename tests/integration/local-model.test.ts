@@ -55,6 +55,7 @@ describe("local model sessions", () => {
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe("sk-local");
     expect(env.ANTHROPIC_API_KEY).toBe("sk-local");
     expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("32768");
+    expect(env.ENABLE_TOOL_SEARCH).toBe("false");
   });
 
   it("keeps the lean tool set small", () => {
